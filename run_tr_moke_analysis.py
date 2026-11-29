@@ -205,9 +205,10 @@ def run_analysis():
 
     fig.suptitle(
         f"Non-Linear TR-MOKE with Gaussian Beam Profiles (w_pump = w_probe = 10 µm)\n"
-        f"Film: d = {model.d_film*1e9:.0f} nm, G = {model.G_interface/1e6:.0f} MW/m²K, "
+        f"Film: d = {model.d_film*1e9:.0f} nm, G = {model.G_interface/1e6:.0f} MW/m²K | "
+        f"Substrate: k = {model.substrate_k:.0f} W/(m·K), C_v = {model.substrate_Cv/1e6:.1f} MJ/(m³·K) (e_s = {model.effusivity_substrate:.0f} J/m²K√s)\n"
         f"T_c = {model.T_c:.0f} K, T_0 = {model.T_0:.0f} K (Critical Peak Fluence = {model.critical_incident_fluence:.1f} J/m²)",
-        fontsize=13,
+        fontsize=12,
         fontweight="bold",
     )
     plt.savefig("tr_moke_nonlinear_comparison.png", dpi=300)
@@ -266,7 +267,7 @@ def run_analysis():
     r_c_um[mask_above] = (model.w_pump * 1e6) * np.sqrt(0.5 * np.log(dense_fluences[mask_above] / model.critical_incident_fluence))
 
     ax2.plot(dense_fluences, r_c_um, color="tab:red", lw=2.5, label="Demagnetized Spot Radius $r_c$ ($T > T_c$)")
-    ax2.axhline(10.0, color="tab:blue", ls="--", lw=1.5, label="Probe Beam 1/e² Radius ($w = 10\ \mu\mathrm{m}$)")
+    ax2.axhline(10.0, color="tab:blue", ls="--", lw=1.5, label=r"Probe Beam 1/e² Radius ($w = 10\ \mu\mathrm{m}$)")
     ax2.axvline(model.critical_incident_fluence, color="tab:red", ls=":", lw=2.0, label=f"Critical Fluence ({model.critical_incident_fluence:.1f} J/m²)")
 
     ax2.set_xlabel("Peak Incident Pump Fluence F_peak (J/m²)")

@@ -5,10 +5,11 @@ Physical model of the non-linear response of a ferromagnetic thin film transduce
 in a Time-Resolved Magneto-Optic Kerr Effect (TR-MOKE) experiment.
 
 Physical Assumptions:
-- Thin metal film on a substrate with extremely high thermal conductivity (infinite heat sink).
+- Thin metal film on a substrate with finite thermal conductivity and volumetric heat capacity.
+- Heat flow is predominately one-dimensional and governed by the substrate thermal effusivity:
+      e_s = sqrt(k_s * C_v,s)
 - Film cools to the substrate via interfacial thermal conductance G.
-- Thermal response is governed by a simple exponential decay:
-      d(Delta_T)/dt = - (G / C_film) * Delta_T = - Delta_T / tau_th
+- Default substrate properties are sapphire: k_s = 35 W/(m*K), C_v,s = 3.1 MJ/(m^3*K).
 - Magnetization M(T) follows a power law below Curie temperature T_c:
       M(T) = M_0 * [1 - (T / T_c)^gamma]   (Bloch law, default gamma = 3/2)
       or M_0 * (1 - T / T_c)^gamma
@@ -21,7 +22,8 @@ Physical Assumptions:
 from dataclasses import dataclass
 from typing import Literal, Optional, Tuple, Union
 import numpy as np
-from scipy.special import erf
+from scipy.special import erf, wofz
+from scipy.optimize import brentq
 
 
 @dataclass
@@ -62,6 +64,12 @@ class TRMOKEModel:
     pulse_width_sigma : float
         Gaussian pulse width sigma (in seconds) for instrument response convolution.
         Set to 0 for ideal instantaneous step response. Default: 1.5e-12 (1.5 ps).
+    substrate_k : float or None
+        Thermal conductivity of the substrate in W/(m*K).
+        Default: 35.0 W/(m*K) (sapphire). Set to np.inf or None for infinite heat sink.
+    substrate_Cv : float or None
+        Volumetric heat capacity of the substrate in J/(m^3*K).
+        Default: 3.1 MJ/(m^3*K) = 3.1e6 J/(m^3*K) (sapphire). Set to np.inf or None for infinite heat sink.
     """
 
     d_film: float = 20e-9
@@ -81,11 +89,105 @@ class TRMOKEModel:
     w_pump: float = 10e-6
     w_probe: float = 10e-6
     n_spatial_nodes: int = 50
+    substrate_k: Optional[float] = 35.0
+    substrate_Cv: Optional[float] = 3.1e6
 
     @property
     def C_film(self) -> float:
         """Areal heat capacity of the metal film (J / (m^2 * K))."""
         return self.C_v * self.d_film
+
+    @property
+    def effusivity_substrate(self) -> float:
+        """
+        Thermal effusivity of the substrate in J / (m^2 * K * s^0.5).
+        Governs 1D heat flow into the semi-infinite substrate:
+            e_s = sqrt(k_sub * C_v_sub)
+        For sapphire (default):
+            k_sub = 35 W/(m*K), C_v_sub = 3.1 MJ/(m^3*K) = 3.1e6 J/(m^3*K)
+            e_s = sqrt(35 * 3.1e6) = 10,416.33 J/(m^2 * K * s^0.5).
+        Returns np.inf if substrate_k or substrate_Cv is infinite or None.
+        """
+        if self.substrate_k is None or self.substrate_Cv is None:
+            return np.inf
+        if np.isinf(self.substrate_k) or np.isinf(self.substrate_Cv):
+            return np.inf
+        return float(np.sqrt(self.substrate_k * self.substrate_Cv))
+
+    @property
+    def substrate_effusivity(self) -> float:
+        """Alias for effusivity_substrate."""
+        return self.effusivity_substrate
+
+    def _substrate_roots(self) -> Tuple[complex, complex]:
+        r"""
+        Characteristic roots p1, p2 for 1D heat diffusion from the thin film
+        into a semi-infinite substrate across interfacial conductance G.
+            u^2 + (G / e_s) * u + (G / C_film) = 0
+            u = sqrt(s)
+            p1, p2 = (alpha \mp sqrt(alpha^2 - 4*beta)) / 2
+        where alpha = G / e_s and beta = G / C_film = 1 / tau_thermal.
+        """
+        e_s = self.effusivity_substrate
+        if np.isinf(e_s):
+            return 0.0 + 0j, (1.0 / self.tau_thermal) + 0j
+        alpha = self.G_interface / e_s
+        beta = 1.0 / self.tau_thermal
+        disc = alpha**2 - 4.0 * beta
+        sqrt_disc = np.sqrt(disc + 0j)
+        p1 = (alpha - sqrt_disc) / 2.0
+        p2 = (alpha + sqrt_disc) / 2.0
+        return p1, p2
+
+    def thermal_decay_kernel(self, t: Union[float, np.ndarray]) -> Union[float, np.ndarray]:
+        """
+        Exact normalized 1D thermal impulse response h(t) = Delta_T(t) / Delta_T_jump
+        of the metal film on a substrate with finite effusivity e_s across interface conductance G.
+
+        Analytical form in Laplace domain:
+            bar{T}(s) / Delta_T_jump = (u + alpha) / [u * (u^2 + alpha*u + beta)]
+        where u = sqrt(s), alpha = G / e_s, beta = G / C_film.
+
+        Time-domain solution:
+            h(t) = Re{ [p2 * w(i*p1*sqrt(t)) - p1 * w(i*p2*sqrt(t))] / (p2 - p1) }
+        where w(z) = exp(-z^2) * erfc(-i*z) is the Faddeeva function.
+
+        When e_s -> infty, h(t) reduces exactly to exp(-t / tau_thermal).
+        """
+        e_s = self.effusivity_substrate
+        t_arr = np.asarray(t, dtype=float)
+        is_scalar = np.isscalar(t)
+
+        if np.isinf(e_s):
+            h = np.where(t_arr >= 0.0, np.exp(-t_arr / self.tau_thermal), 0.0)
+            if is_scalar:
+                return float(h.item())
+            return h
+
+        p1, p2 = self._substrate_roots()
+        h = np.zeros_like(t_arr, dtype=float)
+        pos = t_arr > 0.0
+
+        if np.any(pos):
+            t_pos = t_arr[pos]
+            sqrt_t = np.sqrt(t_pos)
+            z1 = 1j * p1 * sqrt_t
+            z2 = 1j * p2 * sqrt_t
+            w1 = wofz(z1)
+            w2 = wofz(z2)
+            diff_p = p2 - p1
+            if abs(diff_p) > 1e-12:
+                val = (p2 * w1 - p1 * w2) / diff_p
+            else:
+                val = (1.0 - 2.0 * (p1**2) * t_pos) * w1 + (2.0 * p1 * sqrt_t) / np.sqrt(np.pi)
+            h[pos] = np.real(val)
+
+        h[t_arr == 0.0] = 1.0
+        h[t_arr < 0.0] = 0.0
+
+        if is_scalar:
+            return float(h.item())
+        return h
 
     @property
     def tau_thermal(self) -> float:
@@ -197,15 +299,28 @@ class TRMOKEModel:
 
     def duration_above_curie(self, incident_fluence: float) -> float:
         """
-        Analytical time (seconds) during which the film temperature remains above T_c
+        Time (seconds) during which the film temperature remains above T_c
         following a single pump pulse of given incident fluence.
         If Delta_T_jump <= T_c - T_0, returns 0.0.
+        For an infinite heat sink:
             t_above = tau_th * ln( Delta_T_jump / (T_c - T_0) )
+        For a substrate with finite effusivity, solves h(t) = (T_c - T_0) / Delta_T_jump.
         """
         delta_T_jump = self.pulse_temperature_jump(incident_fluence)
         if delta_T_jump <= self.delta_T_curie or self.delta_T_curie == 0:
             return 0.0
-        return self.tau_thermal * np.log(delta_T_jump / self.delta_T_curie)
+
+        if np.isinf(self.effusivity_substrate):
+            return self.tau_thermal * np.log(delta_T_jump / self.delta_T_curie)
+
+        target_ratio = self.delta_T_curie / delta_T_jump
+        t_est = (self.C_film / (self.effusivity_substrate * target_ratio)) ** 2 / np.pi
+        t_max = max(10.0 * self.tau_thermal, 4.0 * t_est)
+        while self.thermal_decay_kernel(t_max) > target_ratio:
+            t_max *= 2.0
+
+        t_above = brentq(lambda t: self.thermal_decay_kernel(t) - target_ratio, 0.0, t_max)
+        return float(t_above)
 
     def single_pulse_thermal_profile(
         self,
@@ -214,7 +329,8 @@ class TRMOKEModel:
         use_convolution: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Compute temperature rise Delta_T(t_d) and absolute temperature T(t_d) for a single pulse.
+        Compute temperature rise Delta_T(t_d) and absolute temperature T(t_d) for a single pulse,
+        incorporating 1D substrate heat flow governed by thermal effusivity.
 
         Parameters:
         -----------
@@ -223,8 +339,8 @@ class TRMOKEModel:
         incident_fluence : float
             Pump pulse energy per unit area in J/m^2.
         use_convolution : bool
-            If True and pulse_width_sigma > 0, convolves exponential decay with Gaussian pulse.
-            If False or pulse_width_sigma == 0, uses Heaviside step function.
+            If True and pulse_width_sigma > 0, convolves thermal decay with Gaussian pulse.
+            If False or pulse_width_sigma == 0, uses Heaviside step response.
 
         Returns:
         --------
@@ -236,6 +352,7 @@ class TRMOKEModel:
         delta_T_jump = self.pulse_temperature_jump(incident_fluence)
         tau = self.tau_thermal
         sigma = self.pulse_width_sigma
+        e_s = self.effusivity_substrate
 
         if use_convolution and sigma > 0:
             # Analytical convolution of exponential decay H(t)*exp(-t/tau) with Gaussian pulse
@@ -243,13 +360,27 @@ class TRMOKEModel:
             # Integral: 1/2 * exp((sigma^2 / (2*tau^2)) - (t / tau)) * [1 + erf((t - sigma^2/tau) / (sqrt(2)*sigma))]
             arg_exp = (sigma**2 / (2.0 * tau**2)) - (t_delay / tau)
             arg_erf = (t_delay - (sigma**2 / tau)) / (np.sqrt(2.0) * sigma)
-            
+
             # Prevent overflow for large negative delay
-            delta_T = 0.5 * delta_T_jump * np.exp(np.clip(arg_exp, -100.0, 100.0)) * (1.0 + erf(arg_erf))
-            # Zero out any numerical artifacts at deep negative delay
-            delta_T[t_delay < -5.0 * sigma] = 0.0
+            delta_T_exp = 0.5 * delta_T_jump * np.exp(np.clip(arg_exp, -100.0, 100.0)) * (1.0 + erf(arg_erf))
+            delta_T_exp[t_delay < -5.0 * sigma] = 0.0
+
+            if np.isinf(e_s):
+                delta_T = delta_T_exp
+            else:
+                # With substrate effusivity, h(t) deviates from exp(-t/tau) for t > 0.
+                # Because pulse width sigma (1.5 ps) << tau_thermal (600 ps), the convolution
+                # over the fast optical cross-correlation matches the smooth erf rise,
+                # transitioning into the exact substrate decay kernel h(t).
+                t_pos_clipped = np.maximum(0.0, t_delay)
+                h_pos = self.thermal_decay_kernel(t_pos_clipped)
+                exp_decay_pos = np.exp(-t_pos_clipped / tau)
+                ratio = np.where(exp_decay_pos > 1e-30, h_pos / exp_decay_pos, 1.0)
+                delta_T = delta_T_exp * ratio
+                mask_post = t_delay > 5.0 * sigma
+                delta_T[mask_post] = delta_T_jump * h_pos[mask_post]
         else:
-            delta_T = np.where(t_delay >= 0.0, delta_T_jump * np.exp(-t_delay / tau), 0.0)
+            delta_T = np.where(t_delay >= 0.0, delta_T_jump * self.thermal_decay_kernel(t_delay), 0.0)
 
         T = self.T_0 + delta_T
         return delta_T, T
@@ -330,65 +461,70 @@ class TRMOKEModel:
         else:
             raise ValueError(f"Unknown modulation_type: {modulation_type}")
 
-        # Multi-pulse inter-pulse accumulation factor:
-        # Since tau_th ~ 600 ps and tau_rep = 12.5 ns, decay per pulse is exp(-12.5/0.6) ~ 1e-9.
-        # But for arbitrary parameters, we compute the exact periodic accumulation.
-        decay_per_pulse = np.exp(-tau_rep / tau_th)
+        delta_T_jump = self.pulse_temperature_jump(incident_fluence)
+        e_s = self.effusivity_substrate
 
         # Precompute the accumulated background temperature rise before each pulse k:
-        # 1. High-frequency pulse-to-pulse residual from exponential decay:
-        delta_T_jump = self.pulse_temperature_jump(incident_fluence)
-        decay_cycle = np.exp(-t_mod / tau_th)
-        cycle_denom = max(1e-15, 1.0 - decay_cycle)
+        if np.isinf(e_s):
+            # Infinite substrate: pure exponential decay
+            decay_per_pulse = np.exp(-tau_rep / tau_th)
+            decay_cycle = np.exp(-t_mod / tau_th)
+            cycle_denom = max(1e-15, 1.0 - decay_cycle)
+            T_accum = np.zeros(n_pulses)
+            for k in range(n_pulses):
+                acc = 0.0
+                for j in range(1, n_pulses + 1):
+                    prev_idx = (k - j) % n_pulses
+                    acc += mod_weights[prev_idx] * delta_T_jump * (decay_per_pulse ** j)
+                T_accum[k] = acc / cycle_denom
+        else:
+            # Finite effusivity substrate: sum inter-pulse accumulation across the pulses of one modulation cycle
+            j_arr = np.arange(1, n_pulses + 1)
+            t_past = j_arr * tau_rep
+            h_past = self.thermal_decay_kernel(t_past)
+            T_accum = np.zeros(n_pulses)
+            for k in range(n_pulses):
+                prev_indices = (k - j_arr) % n_pulses
+                T_accum[k] = np.sum(mod_weights[prev_indices] * delta_T_jump * h_past)
 
-        T_accum = np.zeros(n_pulses)
-        for k in range(n_pulses):
-            acc = 0.0
-            for j in range(1, n_pulses + 1):
-                prev_idx = (k - j) % n_pulses
-                acc += mod_weights[prev_idx] * delta_T_jump * (decay_per_pulse ** j)
-            T_accum[k] = acc / cycle_denom
-
-        # 2. Modulation-frequency baseline temperature oscillation:
+        # Baseline temperature oscillation at modulation frequency:
         # In real TDTR / TR-MOKE, periodic pump modulation deposits average power
         # that produces a baseline temperature wave at f_mod with thermal phase lag psi:
         psi = np.radians(self.thermal_phase_lag)
         T_mod_baseline = self.accum_ratio * delta_T_jump * (1.0 + np.cos(2.0 * np.pi * self.f_mod * t_pulse - psi))
 
-        # Now evaluate signal for each probe delay t_d:
-        V_in = np.zeros_like(t_delay, dtype=float)
-        V_out = np.zeros_like(t_delay, dtype=float)
-
+        t_delay_arr = np.atleast_1d(np.asarray(t_delay, dtype=float))
         omega_ref = 2.0 * np.pi * self.f_mod * harmonic
 
-        # For each delay t_d, evaluate M_k(t_d) for all k, then Fourier project
-        for i, td in enumerate(t_delay):
-            M_samples = np.zeros(n_pulses)
-            for k in range(n_pulses):
-                # Effective temperature at delay td after pulse k:
-                # Prior pulse accumulation decays as exp(-td / tau_th) for td >= 0
-                accum_at_td = T_accum[k] * np.exp(-max(0.0, td) / tau_th) if td >= 0 else T_accum[k]
-                
-                # Pulse k contribution:
-                dT_k, _ = self.single_pulse_thermal_profile(
-                    np.array([td]), incident_fluence * mod_weights[k], use_convolution=True
-                )
-                T_total = self.T_0 + T_mod_baseline[k] + accum_at_td + dT_k[0]
-                M_samples[k] = self.magnetization(T_total)
+        # Decay factor of accumulated background over delay t_d:
+        if np.isinf(e_s):
+            decay_ratio = np.where(t_delay_arr >= 0.0, np.exp(-t_delay_arr / tau_th), 1.0)
+        else:
+            decay_ratio = np.where(
+                t_delay_arr >= 0.0,
+                self.thermal_decay_kernel(tau_rep + t_delay_arr) / max(1e-15, float(self.thermal_decay_kernel(tau_rep))),
+                1.0,
+            )
 
-            # Signal difference relative to base magnetization
-            delta_M_k = M_samples - m_base
+        M_samples = np.zeros((n_pulses, len(t_delay_arr)), dtype=float)
+        for k in range(n_pulses):
+            dT_k, _ = self.single_pulse_thermal_profile(
+                t_delay_arr, incident_fluence * mod_weights[k], use_convolution=True
+            )
+            accum_at_td = T_accum[k] * decay_ratio
+            T_total = self.T_0 + T_mod_baseline[k] + accum_at_td + dT_k
+            M_samples[k, :] = self.magnetization(T_total)
 
-            # Lock-in demodulation at harmonic f_mod:
-            # Discrete Fourier sum over the N pulses in the modulation cycle:
-            ref_cos = np.cos(omega_ref * t_pulse)
-            ref_sin = np.sin(omega_ref * t_pulse)
+        delta_M_k = M_samples - m_base
+        ref_cos = np.cos(omega_ref * t_pulse)
+        ref_sin = np.sin(omega_ref * t_pulse)
 
-            # Normalization factor 2 / N for single-channel peak amplitude
-            V_in[i] = (2.0 / n_pulses) * np.sum(delta_M_k * ref_cos)
-            V_out[i] = (2.0 / n_pulses) * np.sum(delta_M_k * ref_sin)
-
+        V_in = (2.0 / n_pulses) * np.tensordot(ref_cos, delta_M_k, axes=(0, 0))
+        V_out = (2.0 / n_pulses) * np.tensordot(ref_sin, delta_M_k, axes=(0, 0))
         V_amp = np.sqrt(V_in**2 + V_out**2)
+
+        if np.isscalar(t_delay):
+            return float(V_in[0]), float(V_out[0]), float(V_amp[0])
         return V_in, V_out, V_amp
 
     def calibrated_lockin_response(
@@ -562,12 +698,20 @@ class TRMOKEModel:
 
     def summary_dict(self) -> dict:
         """Return a dictionary of all key physical parameters and derived quantities."""
+        e_s = self.effusivity_substrate
+        sub_eff_str = f"{e_s:.1f} J/(m^2*K*s^0.5)" if not np.isinf(e_s) else "Infinite"
+        sub_k_str = f"{self.substrate_k:.1f} W/(m*K)" if self.substrate_k is not None and not np.isinf(self.substrate_k) else "Infinite"
+        sub_Cv_str = f"{self.substrate_Cv / 1e6:.2f} MJ/(m^3*K)" if self.substrate_Cv is not None and not np.isinf(self.substrate_Cv) else "Infinite"
+
         return {
             "Film thickness d": f"{self.d_film * 1e9:.1f} nm",
             "Interface conductance G": f"{self.G_interface / 1e6:.1f} MW/(m^2*K)",
             "Volumetric heat capacity C_v": f"{self.C_v / 1e6:.2f} J/(cm^3*K)",
             "Areal heat capacity C_film": f"{self.C_film * 1e3:.2f} mJ/(m^2*K)",
             "Thermal decay time tau_th": f"{self.tau_thermal * 1e12:.1f} ps ({self.tau_thermal * 1e9:.3f} ns)",
+            "Substrate thermal conductivity k_sub": sub_k_str,
+            "Substrate heat capacity C_v,sub": sub_Cv_str,
+            "Substrate thermal effusivity e_s": sub_eff_str,
             "Base temperature T_0": f"{self.T_0:.1f} K",
             "Curie temperature T_c": f"{self.T_c:.1f} K",
             "Delta T to reach Curie (T_c - T_0)": f"{self.delta_T_curie:.1f} K",

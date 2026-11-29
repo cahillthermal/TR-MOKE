@@ -26,15 +26,36 @@ A physical simulation package for modeling the non-linear thermal, magnetic, and
 
 ## Physical Background & Theory
 
-### 1. Thermal Decay Dynamics
-The sample consists of a ferromagnetic metal thin film of thickness $d$ deposited on a substrate with extremely high thermal conductivity (infinite heat sink maintained at base temperature $T_0 = 300\text{ K}$).
+### 1. Thermal Dynamics with Substrate Effusivity
+The sample consists of a ferromagnetic metal thin film of thickness $d$ deposited on a substrate with finite thermal conductivity $\Lambda_s$ and volumetric heat capacity $C_s$. Heat flow is predominantly one-dimensional along the surface normal $z$, governed by the substrate thermal effusivity:
+$$e_s = \sqrt{\Lambda_s C_s}$$
+By default, the model uses the physical properties of a **sapphire substrate**:
+- Thermal conductivity: $\Lambda_s = 35\text{ W}/(\text{m}\cdot\text{K})$
+- Volumetric heat capacity: $C_s = 3.1\text{ MJ}/(\text{m}^3\cdot\text{K}) = 3.1 \times 10^6\text{ J}/(\text{m}^3\cdot\text{K})$
+- Resulting thermal effusivity: $e_s = \sqrt{35 \times 3.1 \times 10^6} \approx 10,416.3\text{ J}/(\text{m}^2\cdot\text{K}\cdot\text{s}^{1/2})$
 
-Cooling of the film is dominated by heat transport across the interface thermal conductance per unit area $G$. The thermal response of the metal film is governed by a simple exponential decay:
-$$\frac{d(\Delta T)}{dt} = -\frac{G}{C_{\mathrm{film}}} \Delta T = -\frac{1}{\tau_{\mathrm{th}}} \Delta T$$
-
+Cooling of the thin film into the semi-infinite substrate is mediated by the interface thermal conductance per unit area $G$. The energy balance and 1D heat diffusion equations are:
+$$C_{\mathrm{film}} \frac{dT_{\mathrm{film}}}{dt} = -q(t) = -G \left[ T_{\mathrm{film}}(t) - T_{\mathrm{sub}}(z=0, t) \right]$$
+$$C_s \frac{\partial T_{\mathrm{sub}}}{\partial t} = \Lambda_s \frac{\partial^2 T_{\mathrm{sub}}}{\partial z^2}, \quad -\Lambda_s \left. \frac{\partial T_{\mathrm{sub}}}{\partial z} \right|_{z=0} = q(t)$$
 Where:
-- $C_{\mathrm{film}} = C_v \cdot d$ is the areal heat capacity of the metal film ($60\text{ mJ}/(\text{m}^2\cdot\text{K})$).
-- $\tau_{\mathrm{th}} = \frac{C_{\mathrm{film}}}{G} = \frac{C_v d}{G} = 600\text{ ps}$ is the characteristic thermal relaxation time constant.
+- $C_{\mathrm{film}} = C_v \cdot d$ is the areal heat capacity of the metal film ($60\text{ mJ}/(\text{m}^2\cdot\text{K})$ for $20\text{ nm}$ film).
+- $\tau_{\mathrm{th}} = \frac{C_{\mathrm{film}}}{G} = 600\text{ ps}$ is the characteristic film-interface relaxation time constant.
+
+#### Exact Analytical Solution
+Applying the Laplace transform in 1D yields the exact film temperature response:
+$$\bar{T}_{\mathrm{film}}(s) = \Delta T_{\mathrm{jump}} \frac{u + \alpha}{u \left( u^2 + \alpha u + \beta \right)}$$
+where $u = \sqrt{s}$, $\alpha = \frac{G}{e_s}$, and $\beta = \frac{G}{C_{\mathrm{film}}} = \frac{1}{\tau_{\mathrm{th}}}$.
+
+The analytical time-domain impulse response $h(t) = \Delta T_{\mathrm{film}}(t) / \Delta T_{\mathrm{jump}}$ is:
+$$h(t) = \operatorname{Re}\left\{ \frac{p_2 w(i p_1 \sqrt{t}) - p_1 w(i p_2 \sqrt{t})}{p_2 - p_1} \right\}$$
+where:
+- $p_1, p_2 = \frac{\alpha \mp \sqrt{\alpha^2 - 4\beta}}{2}$ are the characteristic roots.
+- $w(z) = e^{-z^2} \operatorname{erfc}(-i z)$ is the Faddeeva function (evaluated via [`scipy.special.wofz`](tr_moke_model.py:24)).
+
+**Limiting Behaviors**:
+- **Short times ($t \to 0$)**: $h(0) = 1.0$ and $\left.\frac{dh}{dt}\right|_{t=0^+} = -\frac{1}{\tau_{\mathrm{th}}}$, matching initial interfacial cooling.
+- **Long times ($t \gg \tau_{\mathrm{th}}$)**: $h(t) \sim \frac{C_{\mathrm{film}}}{e_s \sqrt{\pi t}}$, recovering classical 1D thermal diffusion from an instantaneous surface source into a substrate of effusivity $e_s$.
+- **Infinite substrate limit ($e_s \to \infty$)**: $h(t)$ reduces identically to the simple exponential decay $\exp(-t / \tau_{\mathrm{th}})$.
 
 When a pump pulse with incident fluence $F_0$ strikes the film, the instantaneous temperature jump is:
 $$\Delta T_{\mathrm{jump}} = \frac{A \cdot F_0}{C_{\mathrm{film}}}$$
@@ -81,21 +102,24 @@ Because $M(T)$ is strongly non-linear, evaluating $\langle M(T(r)) \rangle$ is p
 
 | Parameter | Symbol | Default Value | SI Units | Reference in Code |
 |---|---|---|---|---|
-| Film Thickness | $d$ | 20.0 | $\text{nm}$ ($20 \times 10^{-9}\text{ m}$) | [`TRMOKEModel.d_film`](tr_moke_model.py:67) |
-| Interface Conductance | $G$ | 100.0 | $\text{MW}/(\text{m}^2\cdot\text{K})$ ($10^8\text{ W}/(\text{m}^2\cdot\text{K})$) | [`TRMOKEModel.G_interface`](tr_moke_model.py:68) |
-| Volumetric Heat Capacity | $C_v$ | 3.0 | $\text{J}/(\text{cm}^3\cdot\text{K})$ ($3 \times 10^6\text{ J}/(\text{m}^3\cdot\text{K})$) | [`TRMOKEModel.C_v`](tr_moke_model.py:69) |
-| Areal Heat Capacity | $C_{\mathrm{film}}$ | 60.0 | $\text{mJ}/(\text{m}^2\cdot\text{K})$ ($0.06\text{ J}/(\text{m}^2\cdot\text{K})$) | [`TRMOKEModel.C_film`](tr_moke_model.py:86) |
-| Thermal Decay Time | $\tau_{\mathrm{th}}$ | 600.0 | $\text{ps}$ ($0.6 \times 10^{-9}\text{ s}$) | [`TRMOKEModel.tau_thermal`](tr_moke_model.py:90) |
-| Base Temperature | $T_0$ | 300.0 | $\text{K}$ | [`TRMOKEModel.T_0`](tr_moke_model.py:71) |
-| Curie Temperature | $T_c$ | 330.0 | $\text{K}$ | [`TRMOKEModel.T_c`](tr_moke_model.py:70) |
-| Magnetization Model | `mag_model` | `'bloch'` | Bloch power law (or `'critical'`) | [`TRMOKEModel.mag_model`](tr_moke_model.py:77) |
-| Temperature Exponent | $\alpha$ | 1.5 | $3/2$ (or $\beta = 0.36$ in critical model) | [`TRMOKEModel.mag_exponent`](tr_moke_model.py:72) |
-| Pump Absorptance | $A$ | 0.30 | 30% | [`TRMOKEModel.absorptance`](tr_moke_model.py:75) |
-| Critical Incident Fluence | $F_{\mathrm{crit}}$ | 6.0 | $\text{J/m}^2$ ($0.60\text{ mJ/cm}^2$) | [`TRMOKEModel.critical_incident_fluence`](tr_moke_model.py:129) |
-| Laser Repetition Rate | $f_{\mathrm{rep}}$ | 80.0 | $\text{MHz}$ ($\tau_{\mathrm{rep}} = 12.5\text{ ns}$) | [`TRMOKEModel.f_rep`](tr_moke_model.py:74) |
-| Pump Modulation Frequency | $f_{\mathrm{mod}}$ | 10.0 | $\text{MHz}$ ($T_{\mathrm{mod}} = 100\text{ ns}$) | [`TRMOKEModel.f_mod`](tr_moke_model.py:73) |
-| Pump Beam $1/e^2$ Radius | $w_0$ | 10.0 | $\mu\text{m}$ ($10 \times 10^{-6}\text{ m}$) | [`TRMOKEModel.w_pump`](tr_moke_model.py:81) |
-| Probe Beam $1/e^2$ Radius | $w_1$ | 10.0 | $\mu\text{m}$ ($10 \times 10^{-6}\text{ m}$) | [`TRMOKEModel.w_probe`](tr_moke_model.py:82) |
+| Film Thickness | $d$ | 20.0 | $\text{nm}$ ($20 \times 10^{-9}\text{ m}$) | [`TRMOKEModel.d_film`](tr_moke_model.py:73) |
+| Interface Conductance | $G$ | 100.0 | $\text{MW}/(\text{m}^2\cdot\text{K})$ ($10^8\text{ W}/(\text{m}^2\cdot\text{K})$) | [`TRMOKEModel.G_interface`](tr_moke_model.py:74) |
+| Volumetric Heat Capacity (Film) | $C_v$ | 3.0 | $\text{J}/(\text{cm}^3\cdot\text{K})$ ($3 \times 10^6\text{ J}/(\text{m}^3\cdot\text{K})$) | [`TRMOKEModel.C_v`](tr_moke_model.py:75) |
+| Areal Heat Capacity | $C_{\mathrm{film}}$ | 60.0 | $\text{mJ}/(\text{m}^2\cdot\text{K})$ ($0.06\text{ J}/(\text{m}^2\cdot\text{K})$) | [`TRMOKEModel.C_film`](tr_moke_model.py:96) |
+| Substrate Thermal Conductivity | $\Lambda_s$ | 35.0 | $\text{W}/(\text{m}\cdot\text{K})$ (Sapphire default) | [`TRMOKEModel.substrate_k`](tr_moke_model.py:92) |
+| Substrate Volumetric Heat Capacity | $C_s$ | 3.1 | $\text{MJ}/(\text{m}^3\cdot\text{K})$ ($3.1 \times 10^6\text{ J}/(\text{m}^3\cdot\text{K})$) | [`TRMOKEModel.substrate_Cv`](tr_moke_model.py:93) |
+| Substrate Thermal Effusivity | $e_s$ | 10416.3 | $\text{J}/(\text{m}^2\cdot\text{K}\cdot\text{s}^{1/2})$ ($\sqrt{\Lambda_s C_s}$) | [`TRMOKEModel.effusivity_substrate`](tr_moke_model.py:101) |
+| Thermal Decay Time Constant | $\tau_{\mathrm{th}}$ | 600.0 | $\text{ps}$ ($C_{\mathrm{film}} / G$) | [`TRMOKEModel.tau_thermal`](tr_moke_model.py:133) |
+| Base Temperature | $T_0$ | 300.0 | $\text{K}$ | [`TRMOKEModel.T_0`](tr_moke_model.py:77) |
+| Curie Temperature | $T_c$ | 330.0 | $\text{K}$ | [`TRMOKEModel.T_c`](tr_moke_model.py:76) |
+| Magnetization Model | `mag_model` | `'bloch'` | Bloch power law (or `'critical'`) | [`TRMOKEModel.mag_model`](tr_moke_model.py:85) |
+| Temperature Exponent | $\alpha$ | 1.5 | $3/2$ (or $\beta = 0.36$ in critical model) | [`TRMOKEModel.mag_exponent`](tr_moke_model.py:78) |
+| Pump Absorptance | $A$ | 0.30 | 30% | [`TRMOKEModel.absorptance`](tr_moke_model.py:83) |
+| Critical Incident Fluence | $F_{\mathrm{crit}}$ | 6.0 | $\text{J/m}^2$ ($0.60\text{ mJ/cm}^2$) | [`TRMOKEModel.critical_incident_fluence`](tr_moke_model.py:165) |
+| Laser Repetition Rate | $f_{\mathrm{rep}}$ | 80.0 | $\text{MHz}$ ($\tau_{\mathrm{rep}} = 12.5\text{ ns}$) | [`TRMOKEModel.f_rep`](tr_moke_model.py:82) |
+| Pump Modulation Frequency | $f_{\mathrm{mod}}$ | 10.0 | $\text{MHz}$ ($T_{\mathrm{mod}} = 100\text{ ns}$) | [`TRMOKEModel.f_mod`](tr_moke_model.py:81) |
+| Pump Beam $1/e^2$ Radius | $w_0$ | 10.0 | $\mu\text{m}$ ($10 \times 10^{-6}\text{ m}$) | [`TRMOKEModel.w_pump`](tr_moke_model.py:89) |
+| Probe Beam $1/e^2$ Radius | $w_1$ | 10.0 | $\mu\text{m}$ ($10 \times 10^{-6}\text{ m}$) | [`TRMOKEModel.w_probe`](tr_moke_model.py:90) |
 | Probe Delay Range | $t_d$ | -0.5 to 4.0 | $\text{ns}$ ($-500\text{ ps}$ to $+4000\text{ ps}$) | [`run_analysis()`](run_tr_moke_analysis.py:38) |
 
 ---

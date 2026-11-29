@@ -20,6 +20,12 @@ def test_default_parameters():
     assert np.isclose(m.f_mod, 10e6)
     assert np.isclose(m.f_rep, 80e6)
     assert np.isclose(m.absorptance, 0.30)
+    # Default sapphire substrate properties
+    assert np.isclose(m.substrate_k, 35.0)
+    assert np.isclose(m.substrate_Cv, 3.1e6)
+    expected_effusivity = np.sqrt(35.0 * 3.1e6)
+    assert np.isclose(m.effusivity_substrate, expected_effusivity)
+    assert np.isclose(m.substrate_effusivity, expected_effusivity)
 
     # Verify critical model is supported as an option
     m_crit = TRMOKEModel(mag_model="critical", mag_exponent=0.36)
@@ -39,6 +45,39 @@ def test_thermal_properties():
     assert np.isclose(m.critical_absorbed_fluence, 1.8)
     # critical incident fluence = 1.8 / 0.30 = 6.0 J/m^2
     assert np.isclose(m.critical_incident_fluence, 6.0)
+    # Substrate effusivity e_s = sqrt(35 * 3.1e6) ~ 10,416.33 J/(m^2*K*s^0.5)
+    assert np.isclose(m.substrate_effusivity, 10416.333, rtol=1e-4)
+
+    # Test infinite heat sink limit
+    m_inf = TRMOKEModel(substrate_k=np.inf)
+    assert np.isinf(m_inf.substrate_effusivity)
+
+
+def test_substrate_effusivity_kernel():
+    m = TRMOKEModel()
+    # At t = 0, h(0) = 1.0
+    assert np.isclose(m.thermal_decay_kernel(0.0), 1.0)
+    assert np.isclose(m.thermal_decay_kernel(-10e-12), 0.0)
+
+    # For t > 0, h(t) decreases monotonically
+    times = np.array([10e-12, 100e-12, 600e-12, 1e-9, 4e-9])
+    h_vals = m.thermal_decay_kernel(times)
+    assert np.all(np.diff(h_vals) < 0)
+
+    # Finite substrate retains more heat than infinite substrate:
+    h_inf = np.exp(-times / m.tau_thermal)
+    assert np.all(h_vals > h_inf)
+
+    # At long times (e.g. 1 us), h(t) approaches the diffusion limit:
+    # h(t) -> C_film / (e_s * sqrt(pi * t))
+    t_long = 1e-6
+    h_long = m.thermal_decay_kernel(t_long)
+    asymp_long = m.C_film / (m.effusivity_substrate * np.sqrt(np.pi * t_long))
+    assert np.isclose(h_long, asymp_long, rtol=1e-3)
+
+    # Infinite substrate limit recovers pure exponential decay
+    m_inf = TRMOKEModel(substrate_k=np.inf)
+    assert np.allclose(m_inf.thermal_decay_kernel(times), h_inf)
 
 
 def test_magnetization_cutoff():
@@ -52,18 +91,26 @@ def test_magnetization_cutoff():
 
 
 def test_duration_above_curie():
+    # 1. Test infinite heat sink limit
+    m_inf = TRMOKEModel(substrate_k=np.inf)
+    assert m_inf.duration_above_curie(4.0) == 0.0
+    assert np.isclose(m_inf.duration_above_curie(6.0), 0.0)
+    expected_t_inf = 600e-12 * np.log(12.0 / 6.0)
+    assert np.isclose(m_inf.duration_above_curie(12.0), expected_t_inf, rtol=1e-4)
+
+    # 2. Test sapphire substrate default
     m = TRMOKEModel()
-    # Below critical fluence
     assert m.duration_above_curie(4.0) == 0.0
-    # Exactly critical fluence
     assert np.isclose(m.duration_above_curie(6.0), 0.0)
-    # Above critical fluence: t_above = tau_th * ln(F / F_crit)
-    f = 12.0
-    expected_t = 600e-12 * np.log(12.0 / 6.0)
-    assert np.isclose(m.duration_above_curie(f), expected_t)
+    t_above_sapphire = m.duration_above_curie(12.0)
+    # Slower cooling on sapphire increases duration above Curie temperature
+    assert t_above_sapphire > expected_t_inf
+    # Verify that h(t_above) exactly equals delta_T_curie / delta_T_jump = 30 / 60 = 0.5
+    assert np.isclose(m.thermal_decay_kernel(t_above_sapphire), 0.5, rtol=1e-4)
 
 
 def test_single_pulse_asymptotics():
+    # 1. Sapphire substrate (default)
     m = TRMOKEModel(pulse_width_sigma=0.0)  # ideal step
     t_delays = np.array([-1e-9, 0.0, 600e-12, 4e-9])
     fluence = 6.0
@@ -77,23 +124,36 @@ def test_single_pulse_asymptotics():
     assert np.isclose(dT[1], 30.0)
     assert np.isclose(T[1], 330.0)
 
-    # At t = tau_th
-    assert np.isclose(dT[2], 30.0 * np.exp(-1.0))
+    # At t = tau_th: higher than 30 * exp(-1) due to substrate warming
+    assert np.isclose(dT[2], 30.0 * m.thermal_decay_kernel(600e-12))
+    assert dT[2] > 30.0 * np.exp(-1.0)
 
-    # At t = 4 ns (~6.67 tau_th)
-    assert np.isclose(dT[3], 30.0 * np.exp(-4.0 / 0.6), atol=0.1)
+    # At t = 4 ns: governed by substrate effusivity
+    assert np.isclose(dT[3], 30.0 * m.thermal_decay_kernel(4e-9))
+
+    # 2. Infinite substrate limit
+    m_inf = TRMOKEModel(pulse_width_sigma=0.0, substrate_k=np.inf)
+    dT_inf, T_inf = m_inf.single_pulse_thermal_profile(t_delays, fluence, use_convolution=False)
+    assert np.isclose(dT_inf[0], 0.0)
+    assert np.isclose(dT_inf[1], 30.0)
+    assert np.isclose(dT_inf[2], 30.0 * np.exp(-1.0))
+    assert np.isclose(dT_inf[3], 30.0 * np.exp(-4.0 / 0.6), atol=0.1)
 
 
 def test_lockin_periodicity():
-    m = TRMOKEModel(accum_ratio=0.0)
+    # Infinite substrate case
+    m_inf = TRMOKEModel(accum_ratio=0.0, substrate_k=np.inf)
     t_delays = np.linspace(-20e-12, 4e-9, 50)
-    v_in, v_out, v_amp = m.periodic_lockin_response(t_delays, incident_fluence=3.0)
+    v_in_inf, v_out_inf, _ = m_inf.periodic_lockin_response(t_delays, incident_fluence=3.0)
+    assert np.abs(v_in_inf[0]) < np.abs(np.min(v_in_inf)) * 0.05
 
+    # Sapphire substrate default
+    m = TRMOKEModel(accum_ratio=0.0)
+    v_in, v_out, v_amp = m.periodic_lockin_response(t_delays, incident_fluence=3.0)
     assert len(v_in) == 50
     assert np.all(np.isfinite(v_in))
     assert np.all(np.isfinite(v_out))
-    # In-phase signal at t < 0 should be near zero when accum_ratio = 0
-    assert np.abs(v_in[0]) < np.abs(np.min(v_in)) * 0.05
+    assert np.all(np.isfinite(v_amp))
 
 
 def test_calibrated_lockin_leakage():
@@ -164,6 +224,7 @@ def test_magnetization_averaging_vs_temperature_averaging():
 if __name__ == "__main__":
     test_default_parameters()
     test_thermal_properties()
+    test_substrate_effusivity_kernel()
     test_magnetization_cutoff()
     test_duration_above_curie()
     test_single_pulse_asymptotics()
